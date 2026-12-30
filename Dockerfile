@@ -24,12 +24,12 @@ RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /workspace/L
       "transformers>=4.49.0" "huggingface-hub>=0.28.0" "accelerate>=1.3.0" \
       safetensors sentencepiece protobuf ftfy einops \
       "imageio[ffmpeg]" imageio-ffmpeg opencv-python-headless Pillow \
-      edge-tts runpod requests numpy \
+      edge-tts runpod requests numpy faster-whisper \
       omegaconf insightface onnxruntime-gpu mediapipe decord av kornia \
       face-alignment scenedetect librosa soundfile python_speech_features
 
 # Build-time smoke test (guarantees zero broken imports at runtime)
-RUN PYTHONPATH=/workspace/LatentSync python3 -c "import torch; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO + LATENTSYNC 1.5 SMOKE TEST OK! ===')"
+RUN PYTHONPATH=/workspace/LatentSync python3 -c "import torch; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO + LATENTSYNC 1.5 + WHISPER + QWEN SMOKE TEST OK! ===')"
 
 COPY handler.py /workspace/handler.py
 

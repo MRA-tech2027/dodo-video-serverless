@@ -2,7 +2,9 @@ import asyncio
 import base64
 import gc
 import io
+import json
 import os
+import re
 import subprocess
 import tempfile
 import urllib.request
@@ -22,6 +24,8 @@ FLUX_DIR = f"{VOL_ROOT}/FLUX.1-schnell"
 WAN_DIR = f"{VOL_ROOT}/Wan2.2-TI2V-5B-Diffusers"
 LATENTSYNC_ROOT = "/workspace/LatentSync"
 LATENTSYNC_CKPT = f"{VOL_ROOT}/LatentSync-1.5"
+WHISPER_DIR = f"{VOL_ROOT}/whisper-cache"
+QWEN_DIR = f"{VOL_ROOT}/Qwen2.5-3B-Instruct"
 
 # Keep only one heavy pipeline resident at a time so 22GB RTX 4090 NEVER hits OOM
 _active_name = None
@@ -429,6 +433,227 @@ def _run_talking_avatar(inp: dict) -> dict:
         }
 
 
+def _cues_from_transcript_segments(segments: list, total_dur: float) -> list:
+    """Build real speech-grounded Motion-Graphics cues directly from Whisper segments if LLM JSON fails."""
+    if not segments:
+        return []
+    card_types = ["compare", "highlight", "stat_check", "chart", "price_cross"]
+    sfx_list = ["whoosh", "pop", "ding"]
+    # Group adjacent Whisper segments into 4-8 punchy beats
+    target_count = max(3, min(8, len(segments)))
+    step = max(1, len(segments) // target_count)
+    cues = []
+    for i in range(0, len(segments), step):
+        chunk = segments[i:i + step]
+        if not chunk:
+            continue
+        start_s = round(float(chunk[0]["start"]), 1)
+        end_s = round(min(total_dur, float(chunk[-1]["end"])), 1)
+        if end_s - start_s < 1.2:
+            end_s = round(min(total_dur, start_s + 2.5), 1)
+        full_txt = " ".join(s["text"].strip() for s in chunk).strip()
+        words = full_txt.split()
+        headline = " ".join(words[:5])[:40]
+        pill = " ".join(words[:2])[:22] if len(words) >= 2 else headline[:18]
+        sub_text = " ".join(words[5:13])[:46] if len(words) > 5 else full_txt[:46]
+        idx = len(cues)
+        cues.append({
+            "id": f"cue_{idx + 1}",
+            "startSec": start_s,
+            "endSec": end_s,
+            "headline": headline,
+            "pill": pill,
+            "cardType": card_types[idx % len(card_types)],
+            "leftText": " ".join(words[2:5])[:24] or headline[:20],
+            "rightText": " ".join(words[:2])[:24] or "الفكرة",
+            "mainBadge": "🔥" if idx % 2 == 0 else "100%",
+            "subText": sub_text,
+            "dimBackground": idx % 3 == 1,
+            "sfx": sfx_list[idx % len(sfx_list)],
+        })
+        if len(cues) >= 8:
+            break
+    return cues
+
+
+def _run_analyze_video_montage(inp: dict) -> dict:
+    """
+    100% Self-Hosted Egyptian Arabic Speech-to-Motion-Graphics Director (Zero External APIs!):
+      1. faster-whisper (large-v3-turbo) transcribes the uploaded video's real speech with timestamps.
+      2. Qwen2.5-3B-Instruct (local open-source LLM) converts the real transcript into timed Arabic Motion-Graphics Cards.
+    """
+    from faster_whisper import WhisperModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    video_url = str(inp.get("video_url", "")).strip()
+    script_hint = str(inp.get("script_hint", "")).strip()
+    if not video_url:
+        return {"error": "video_url is required"}
+
+    _unload_active()
+    os.makedirs(WHISPER_DIR, exist_ok=True)
+    os.makedirs(QWEN_DIR, exist_ok=True)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        raw_vid = os.path.join(tmpdir, "input.mp4")
+        wav_path = os.path.join(tmpdir, "speech.wav")
+        req = urllib.request.Request(video_url, headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(raw_vid, "wb") as f:
+            f.write(resp.read())
+
+        total_dur = _probe_duration(raw_vid, 30.0)
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", raw_vid, "-vn", "-ac", "1", "-ar", "16000", "-t", "180", wav_path],
+            check=True,
+        )
+
+        # 1) Self-Hosted faster-whisper (large-v3-turbo — super fast & accurate on Egyptian Arabic!)
+        print("[DODO MONTAGE AI] Loading self-hosted Whisper large-v3-turbo...", flush=True)
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        compute_type = "float16" if device == "cuda" else "int8"
+        whisper_model = WhisperModel(
+            "large-v3-turbo",
+            device=device,
+            compute_type=compute_type,
+            download_root=WHISPER_DIR,
+        )
+        seg_iter, info = whisper_model.transcribe(
+            wav_path,
+            beam_size=3,
+            vad_filter=True,
+            vad_parameters=dict(min_silence_duration_ms=400),
+        )
+        segments = []
+        for seg in seg_iter:
+            txt = (seg.text or "").strip()
+            if txt:
+                segments.append({
+                    "start": round(float(seg.start), 2),
+                    "end": round(float(seg.end), 2),
+                    "text": txt,
+                })
+        detected_lang = getattr(info, "language", "ar")
+        full_transcript = " ".join(s["text"] for s in segments).strip()
+        print(f"[DODO MONTAGE AI] Whisper transcribed {len(segments)} segments (lang={detected_lang})", flush=True)
+
+        del whisper_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        if not segments:
+            return {
+                "transcript": "",
+                "cues": [],
+                "duration_sec": round(total_dur, 1),
+                "language": detected_lang,
+                "used_ai": True,
+                "engine": "Dodo Self-Hosted Whisper + Qwen2.5",
+                "note": "لم يتم اكتشاف كلام واضح في الفيديو",
+            }
+
+        # 2) Self-Hosted Qwen2.5-3B-Instruct -> Designs real Motion-Graphics Cards from the transcript!
+        cues = []
+        try:
+            qwen_src = QWEN_DIR if os.path.exists(os.path.join(QWEN_DIR, "config.json")) else "Qwen/Qwen2.5-3B-Instruct"
+            if qwen_src == "Qwen/Qwen2.5-3B-Instruct":
+                print("[DODO MONTAGE AI] Downloading self-hosted Qwen2.5-3B-Instruct to NVMe (one-time)...", flush=True)
+                from huggingface_hub import snapshot_download
+                snapshot_download("Qwen/Qwen2.5-3B-Instruct", local_dir=QWEN_DIR, ignore_patterns=["*.md", ".git*"])
+                qwen_src = QWEN_DIR
+
+            print("[DODO MONTAGE AI] Running self-hosted Qwen2.5 Motion-Graphics Director...", flush=True)
+            tokenizer = AutoTokenizer.from_pretrained(qwen_src)
+            llm = AutoModelForCausalLM.from_pretrained(
+                qwen_src,
+                torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+                device_map="auto" if device == "cuda" else None,
+            )
+
+            timeline_lines = "\n".join(
+                f"[{s['start']:.1f}s - {s['end']:.1f}s]: {s['text']}" for s in segments[:45]
+            )
+            system_msg = (
+                "You are an expert Egyptian Viral Reels Motion-Graphics Director. "
+                "Read the timestamped speech transcript carefully and output ONLY a valid JSON object "
+                'with key "cues" containing 4 to 8 short, punchy Motion-Graphics cards synced to the EXACT timestamps '
+                "and using ONLY the real topics and words spoken in the transcript (in the same language as the speaker, e.g. Egyptian Arabic). "
+                "NEVER invent unrelated topics. Keep headline <= 5 words, pill <= 3 words, subText <= 8 words.\n"
+                "Each cue must have: id, startSec (number), endSec (number), headline, pill, "
+                'cardType (one of: "compare", "price_cross", "stat_check", "chart", "highlight"), '
+                'leftText, rightText, mainBadge, subText, dimBackground (boolean), sfx (one of: "whoosh", "pop", "ding").'
+            )
+            user_msg = f"Total video duration: {total_dur:.1f}s.\n"
+            if script_hint:
+                user_msg += f"Creator hint: {script_hint[:400]}\n"
+            user_msg += f"Transcript:\n{timeline_lines}\n\nReturn strictly valid JSON only."
+
+            messages = [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ]
+            prompt_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = tokenizer([prompt_text], return_tensors="pt").to(llm.device)
+            with torch.no_grad():
+                out_ids = llm.generate(
+                    **inputs,
+                    max_new_tokens=1400,
+                    temperature=0.3,
+                    do_sample=True,
+                )
+            gen_ids = out_ids[0][inputs.input_ids.shape[1]:]
+            raw_out = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+            del llm, tokenizer
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            # Extract JSON object from model output
+            m = re.search(r"\{[\s\S]*\}", raw_out)
+            if m:
+                parsed = json.loads(m.group(0))
+                raw_cues = parsed.get("cues", [])
+                if isinstance(raw_cues, list) and len(raw_cues) > 0:
+                    for idx, c in enumerate(raw_cues[:10]):
+                        s_sec = max(0.0, min(total_dur - 0.5, float(c.get("startSec", 0))))
+                        e_sec = max(s_sec + 1.0, min(total_dur, float(c.get("endSec", s_sec + 4.0))))
+                        ct = str(c.get("cardType", "highlight"))
+                        if ct not in ("compare", "price_cross", "stat_check", "chart", "highlight"):
+                            ct = "highlight"
+                        sf = str(c.get("sfx", "pop"))
+                        if sf not in ("whoosh", "pop", "ding"):
+                            sf = "pop"
+                        cues.append({
+                            "id": str(c.get("id") or f"cue_{idx + 1}"),
+                            "startSec": round(s_sec, 1),
+                            "endSec": round(e_sec, 1),
+                            "headline": str(c.get("headline", ""))[:42],
+                            "pill": str(c.get("pill", ""))[:24],
+                            "cardType": ct,
+                            "leftText": str(c.get("leftText", ""))[:28],
+                            "rightText": str(c.get("rightText", ""))[:28],
+                            "mainBadge": str(c.get("mainBadge", ""))[:14],
+                            "subText": str(c.get("subText", ""))[:48],
+                            "dimBackground": bool(c.get("dimBackground", False)),
+                            "sfx": sf,
+                        })
+        except Exception as llm_err:
+            print(f"[DODO MONTAGE AI] Qwen director fallback to Whisper segments: {llm_err}", flush=True)
+
+        if not cues:
+            cues = _cues_from_transcript_segments(segments, total_dur)
+
+        return {
+            "transcript": full_transcript[:1200],
+            "cues": cues,
+            "duration_sec": round(total_dur, 1),
+            "language": detected_lang,
+            "used_ai": True,
+            "engine": "Dodo Self-Hosted Whisper + Qwen2.5",
+        }
+
+
 def handler(event):
     inp = event.get("input", {})
     task = str(inp.get("task", "text2video")).lower()
@@ -440,6 +665,8 @@ def handler(event):
         return _run_video(inp, is_i2v=False)
     if task == "talking_avatar":
         return _run_talking_avatar(inp)
+    if task == "analyze_video_montage":
+        return _run_analyze_video_montage(inp)
     if task == "tts":
         return _run_tts(inp)
     return {"error": f"Unknown task: {task}"}
