@@ -556,12 +556,16 @@ def _run_analyze_video_montage(inp: dict) -> dict:
         # 2) Self-Hosted Qwen2.5-3B-Instruct -> Designs real Motion-Graphics Cards from the transcript!
         cues = []
         try:
-            qwen_src = QWEN_DIR if os.path.exists(os.path.join(QWEN_DIR, "config.json")) else "Qwen/Qwen2.5-3B-Instruct"
-            if qwen_src == "Qwen/Qwen2.5-3B-Instruct":
+            qwen_ready = (
+                os.path.exists(os.path.join(QWEN_DIR, "config.json"))
+                and os.path.exists(os.path.join(QWEN_DIR, "model-00001-of-00002.safetensors"))
+                and os.path.exists(os.path.join(QWEN_DIR, "model-00002-of-00002.safetensors"))
+            )
+            if not qwen_ready:
                 print("[DODO MONTAGE AI] Downloading self-hosted Qwen2.5-3B-Instruct to NVMe (one-time)...", flush=True)
                 from huggingface_hub import snapshot_download
                 snapshot_download("Qwen/Qwen2.5-3B-Instruct", local_dir=QWEN_DIR, ignore_patterns=["*.md", ".git*"])
-                qwen_src = QWEN_DIR
+            qwen_src = QWEN_DIR
 
             print("[DODO MONTAGE AI] Running self-hosted Qwen2.5 Motion-Graphics Director...", flush=True)
             tokenizer = AutoTokenizer.from_pretrained(qwen_src)
