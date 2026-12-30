@@ -6,7 +6,8 @@ ENV HF_HOME=/workspace/hf_cache
 ENV PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg git curl libsndfile1 fonts-noto-core fonts-dejavu-core && \
+    ffmpeg git curl build-essential libgl1 libglib2.0-0 libsndfile1 \
+    fonts-noto-core fonts-dejavu-core && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
@@ -16,16 +17,19 @@ RUN pip install --no-cache-dir \
       "torch==2.7.1" "torchvision==0.22.1" "torchaudio==2.7.1" \
       --index-url https://download.pytorch.org/whl/cu128
 
-# Latest Diffusers (Wan 2.2 TI2V-5B + FLUX.1-schnell) + video/audio utilities
-RUN pip install --no-cache-dir \
+# Latest Diffusers (Wan 2.2 TI2V-5B + FLUX.1-schnell) + ByteDance LatentSync 1.5 (Egyptian Lip-Sync)
+RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /workspace/LatentSync && \
+    pip install --no-cache-dir \
       "git+https://github.com/huggingface/diffusers.git" \
       "transformers>=4.49.0" "huggingface-hub>=0.28.0" "accelerate>=1.3.0" \
       safetensors sentencepiece protobuf ftfy einops \
       "imageio[ffmpeg]" imageio-ffmpeg opencv-python-headless Pillow \
-      edge-tts runpod requests numpy
+      edge-tts runpod requests numpy \
+      omegaconf insightface onnxruntime-gpu mediapipe decord av kornia \
+      face-alignment scenedetect librosa soundfile python_speech_features
 
 # Build-time smoke test (guarantees zero broken imports at runtime)
-RUN python3 -c "import torch; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; import edge_tts, runpod; print('=== DODO VIDEO SERVERLESS SMOKE TEST OK! ===')"
+RUN PYTHONPATH=/workspace/LatentSync python3 -c "import torch; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO + LATENTSYNC 1.5 SMOKE TEST OK! ===')"
 
 COPY handler.py /workspace/handler.py
 

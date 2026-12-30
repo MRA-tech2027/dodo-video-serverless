@@ -20,6 +20,8 @@ from diffusers.utils import export_to_video
 VOL_ROOT = "/runpod-volume/dodo-video"
 FLUX_DIR = f"{VOL_ROOT}/FLUX.1-schnell"
 WAN_DIR = f"{VOL_ROOT}/Wan2.2-TI2V-5B-Diffusers"
+LATENTSYNC_ROOT = "/workspace/LatentSync"
+LATENTSYNC_CKPT = f"{VOL_ROOT}/LatentSync-1.5"
 
 # Keep only one heavy pipeline resident at a time so 22GB RTX 4090 NEVER hits OOM
 _active_name = None
@@ -238,6 +240,195 @@ def _run_tts(inp: dict) -> dict:
         }
 
 
+def _ensure_latentsync_weights():
+    """Auto-download ByteDance/LatentSync-1.5 (~3.5 GB) into NVMe volume once on first run."""
+    unet_pt = os.path.join(LATENTSYNC_CKPT, "latentsync_unet.pt")
+    whisper_pt = os.path.join(LATENTSYNC_CKPT, "whisper", "tiny.pt")
+    if os.path.exists(unet_pt) and os.path.exists(whisper_pt):
+        return
+    os.makedirs(LATENTSYNC_CKPT, exist_ok=True)
+    print("[DODO LIPSYNC] Downloading ByteDance/LatentSync-1.5 weights to NVMe (~3.5GB, one-time)...", flush=True)
+    from huggingface_hub import snapshot_download
+    snapshot_download(
+        "ByteDance/LatentSync-1.5",
+        local_dir=LATENTSYNC_CKPT,
+        ignore_patterns=["*.md", ".git*"],
+    )
+    print("[DODO LIPSYNC] ByteDance/LatentSync-1.5 weights READY!", flush=True)
+
+
+def _probe_duration(path: str, fallback: float = 8.0) -> float:
+    try:
+        pr = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path],
+            capture_output=True, text=True, timeout=15,
+        )
+        v = float((pr.stdout or "").strip())
+        return v if v > 0 else fallback
+    except Exception:
+        return fallback
+
+
+def _run_talking_avatar(inp: dict) -> dict:
+    """
+    Egyptian UGC Talking Avatar & Singing Lip-Sync (ByteDance LatentSync 1.5 + optional Wan2.2 natural head motion):
+      - Input: image_url (or video_url) + either Egyptian text (edge-tts) OR audio_url (user voice / Dodo v1 song!)
+      - Output: 25fps H.264 MP4 with pixel-sharp Egyptian Arabic lip-sync!
+    """
+    import edge_tts
+
+    image_url = str(inp.get("image_url", "")).strip()
+    video_url = str(inp.get("video_url", "")).strip()
+    audio_url = str(inp.get("audio_url", "")).strip()
+    text = str(inp.get("text", "")).strip()
+    voice_gender = str(inp.get("voice_gender", "female")).lower()
+    voice = str(inp.get("voice", "ar-EG-SalmaNeural" if voice_gender == "female" else "ar-EG-ShakirNeural"))
+    animate_head = bool(inp.get("animate_head", True))
+    max_sec = max(4, min(30, int(inp.get("max_sec", 25))))
+
+    if not image_url and not video_url:
+        return {"error": "image_url or video_url is required"}
+    if not text and not audio_url:
+        return {"error": "text or audio_url is required"}
+
+    _ensure_latentsync_weights()
+    # Ensure LatentSync sees checkpoints symlinked at /workspace/LatentSync/checkpoints
+    ckpt_link = os.path.join(LATENTSYNC_ROOT, "checkpoints")
+    if os.path.islink(ckpt_link) or os.path.exists(ckpt_link):
+        if os.path.islink(ckpt_link):
+            os.unlink(ckpt_link)
+    if not os.path.exists(ckpt_link):
+        os.symlink(LATENTSYNC_CKPT, ckpt_link)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 1. Prepare clean 16kHz mono WAV audio (either Egyptian TTS or downloaded song/voice)
+        audio_wav = os.path.join(tmpdir, "speech.wav")
+        raw_audio = os.path.join(tmpdir, "raw_audio.mp3")
+        if audio_url:
+            req = urllib.request.Request(audio_url, headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(raw_audio, "wb") as f:
+                f.write(resp.read())
+        else:
+            async def _synth():
+                comm = edge_tts.Communicate(text, voice=voice, rate="+5%")
+                await comm.save(raw_audio)
+            asyncio.run(_synth())
+
+        subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-i", raw_audio, "-t", str(max_sec), "-ar", "16000", "-ac", "1", audio_wav],
+            check=True,
+        )
+        audio_dur = min(float(max_sec), _probe_duration(audio_wav, 8.0))
+
+        # 2. Prepare 25fps base talking video (from user video OR Wan2.2-animated photo OR subtle zoom photo)
+        base_vid = os.path.join(tmpdir, "base_25fps.mp4")
+        if video_url:
+            raw_vid = os.path.join(tmpdir, "src_vid.mp4")
+            req = urllib.request.Request(video_url, headers={"User-Agent": "MRA-Dodo-Video/1.0"})
+            with urllib.request.urlopen(req, timeout=45) as resp, open(raw_vid, "wb") as f:
+                f.write(resp.read())
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-stream_loop", "-1", "-i", raw_vid,
+                    "-t", f"{audio_dur:.2f}",
+                    "-vf", "fps=25,scale=512:-2,format=yuv420p",
+                    "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                    base_vid,
+                ],
+                check=True,
+            )
+        else:
+            img = _load_pil_image({"image_url": image_url})
+            src_img_path = os.path.join(tmpdir, "portrait.jpg")
+            img.save(src_img_path, format="JPEG", quality=95)
+
+            if animate_head:
+                try:
+                    # Generate 5s of natural lively head/eye/talking motion with Wan2.2 I2V
+                    pipe = _get_wan("wan_i2v")
+                    tw, th = (480, 832) if img.height >= img.width else (832, 480)
+                    wan_frames = pipe(
+                        image=img.resize((tw, th), Image.LANCZOS),
+                        prompt="Natural friendly person looking directly into smartphone camera talking warmly, subtle natural head nods, eye blinks, authentic live stream selfie lighting, steady camera",
+                        negative_prompt=DEFAULT_NEG,
+                        width=tw,
+                        height=th,
+                        num_frames=81,
+                        num_inference_steps=22,
+                        guidance_scale=4.5,
+                    ).frames[0]
+                    wan_raw = os.path.join(tmpdir, "wan_head.mp4")
+                    export_to_video(wan_frames, wan_raw, fps=16)
+                    # Ping-pong loop smoothly so there is never a jump cut for longer speeches!
+                    subprocess.run(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-stream_loop", "-1", "-i", wan_raw,
+                            "-t", f"{audio_dur:.2f}",
+                            "-vf", "fps=25,format=yuv420p",
+                            "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                            base_vid,
+                        ],
+                        check=True,
+                    )
+                except Exception as e:
+                    print(f"[DODO LIPSYNC] Wan head animation fallback to still portrait: {e}", flush=True)
+                    animate_head = False
+
+            if not animate_head or not os.path.exists(base_vid):
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-loop", "1", "-i", src_img_path,
+                        "-t", f"{audio_dur:.2f}",
+                        "-vf", "scale=576:-2,fps=25,format=yuv420p",
+                        "-an", "-c:v", "libx264", "-preset", "fast", "-crf", "19",
+                        base_vid,
+                    ],
+                    check=True,
+                )
+
+        # 3. Free Wan/FLUX VRAM before running ByteDance LatentSync 1.5
+        _unload_active()
+        synced_mp4 = os.path.join(tmpdir, "latentsync_out.mp4")
+        print(f"[DODO LIPSYNC] Running ByteDance LatentSync 1.5 ({audio_dur:.1f}s @ 25fps)...", flush=True)
+        subprocess.run(
+            [
+                "python3", "-m", "scripts.inference",
+                "--unet_config_path", "configs/unet/stage2.yaml",
+                "--inference_ckpt_path", os.path.join(LATENTSYNC_CKPT, "latentsync_unet.pt"),
+                "--inference_steps", "20",
+                "--guidance_scale", "1.5",
+                "--video_path", base_vid,
+                "--audio_path", audio_wav,
+                "--video_out_path", synced_mp4,
+            ],
+            cwd=LATENTSYNC_ROOT,
+            check=True,
+        )
+
+        # 4. Re-encode cleanly with faststart for instant browser/mobile playback
+        final_mp4 = os.path.join(tmpdir, "final_talking.mp4")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-i", synced_mp4,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "fast",
+                "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+                final_mp4,
+            ],
+            check=True,
+        )
+        video_b64 = base64.b64encode(Path(final_mp4).read_bytes()).decode("ascii")
+        return {
+            "video_b64": video_b64,
+            "content_type": "video/mp4",
+            "duration_sec": round(audio_dur, 1),
+            "voice": voice if not audio_url else "custom_audio",
+        }
+
+
 def handler(event):
     inp = event.get("input", {})
     task = str(inp.get("task", "text2video")).lower()
@@ -247,6 +438,8 @@ def handler(event):
         return _run_video(inp, is_i2v=True)
     if task == "text2video":
         return _run_video(inp, is_i2v=False)
+    if task == "talking_avatar":
+        return _run_talking_avatar(inp)
     if task == "tts":
         return _run_tts(inp)
     return {"error": f"Unknown task: {task}"}
