@@ -15,7 +15,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import numpy as np
 import runpod
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from diffusers import FluxPipeline, WanImageToVideoPipeline, WanPipeline
 from diffusers.utils import export_to_video
 
@@ -38,9 +38,9 @@ ASPECT_IMG = {
 }
 
 ASPECT_VID = {
-    "9:16": (480, 832),
-    "16:9": (832, 480),
-    "1:1": (640, 640),
+    "9:16": (704, 1280),
+    "16:9": (1280, 704),
+    "1:1": (960, 960),
 }
 
 DEFAULT_NEG = (
@@ -137,17 +137,17 @@ def _run_text2image(inp: dict) -> dict:
 
 
 def _run_video(inp: dict, is_i2v: bool) -> dict:
-    prompt = str(inp.get("prompt", "cinematic smooth camera motion, high detail")).strip()
+    prompt = str(inp.get("prompt", "cinematic smooth camera motion, sharp focus, ultra-detailed")).strip()
     neg = str(inp.get("negative_prompt", DEFAULT_NEG))
     aspect = str(inp.get("aspect_ratio", "9:16"))
-    w, h = ASPECT_VID.get(aspect, (480, 832))
-    # 81 frames @ 16fps = 5.06s per seamless shot; chain multiple shots via last_frame for 10s / 15s / 30s!
+    w, h = ASPECT_VID.get(aspect, (704, 1280))
+    # Native 720p HD @ 24fps (121 frames = 5.04s per seamless shot)
     duration_sec = max(5, min(30, int(inp.get("duration_sec", 10))))
-    fps = int(inp.get("fps", 16))
-    num_frames = int(inp.get("num_frames", 81))
-    num_frames = max(25, min(121, ((num_frames - 1) // 4) * 4 + 1))
-    shots = max(1, min(6, round(duration_sec / max(3.0, num_frames / float(fps)))))
-    steps = max(15, min(50, int(inp.get("steps", 28))))
+    fps = int(inp.get("fps", 24))
+    num_frames = int(inp.get("num_frames", 121))
+    num_frames = max(49, min(121, ((num_frames - 1) // 4) * 4 + 1))
+    shots = max(1, min(6, round(duration_sec / max(3.5, num_frames / float(fps)))))
+    steps = max(25, min(50, int(inp.get("steps", 40))))
     guidance = float(inp.get("guidance_scale", 5.0))
     seed = int(inp.get("seed", -1))
 
@@ -156,7 +156,8 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
     target_h = (h // mod_v) * mod_v
 
     all_frames = []
-    current_img = _load_pil_image(inp).resize((target_w, target_h), Image.LANCZOS) if is_i2v else None
+    # Aspect-preserving center crop (ImageOps.fit) so faces and subjects are NEVER stretched!
+    current_img = ImageOps.fit(_load_pil_image(inp), (target_w, target_h), method=Image.LANCZOS) if is_i2v else None
 
     for shot_idx in range(shots):
         use_i2v = is_i2v or (shot_idx > 0 and current_img is not None)
@@ -198,12 +199,12 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
         raw_mp4 = os.path.join(tmpdir, "raw.mp4")
         out_mp4 = os.path.join(tmpdir, "out.mp4")
         export_to_video(all_frames, raw_mp4, fps=fps)
-        # Re-encode with H.264 yuv420p for 100% browser/mobile compatibility & compact size
+        # Re-encode with crisp H.264 yuv420p (CRF 18) for sharp HD playback on all phones & browsers
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
                 "-i", raw_mp4,
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "22", "-preset", "fast",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "fast",
                 "-movflags", "+faststart",
                 out_mp4,
             ],
@@ -548,7 +549,7 @@ def _run_analyze_video_montage(inp: dict) -> dict:
                 "duration_sec": round(total_dur, 1),
                 "language": detected_lang,
                 "used_ai": True,
-                "engine": "Dodo Self-Hosted Whisper + Qwen2.5",
+                "engine": "MRA AI Studio",
                 "note": "لم يتم اكتشاف كلام واضح في الفيديو",
             }
 
@@ -650,7 +651,7 @@ def _run_analyze_video_montage(inp: dict) -> dict:
             "duration_sec": round(total_dur, 1),
             "language": detected_lang,
             "used_ai": True,
-            "engine": "Dodo Self-Hosted Whisper + Qwen2.5",
+            "engine": "MRA AI Studio",
         }
 
 
