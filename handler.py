@@ -4,6 +4,7 @@ import gc
 import io
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -243,6 +244,36 @@ def _run_text2image(inp: dict) -> dict:
     }
 
 
+def _build_shot_prompts(prompt: str, shots: int) -> list:
+    """Ensure multi-shot videos (10s-30s) evolve across distinct camera angles/beats instead of repeating shot 1!"""
+    if shots <= 1:
+        return [prompt]
+    # Check if user wrote timestamped beats like "0-5s: ..." or "5-8s: ..."
+    beat_matches = list(re.finditer(r"(?:^|\n|\s)(\d+(?:[.,]\d+)?\s*-\s*\d+(?:[.,]\d+)?\s*s\s*:)", prompt, re.I))
+    if len(beat_matches) >= 2:
+        base_ctx = prompt[:beat_matches[0].start()].strip()
+        beats = []
+        for i, m in enumerate(beat_matches):
+            end = beat_matches[i + 1].start() if i + 1 < len(beat_matches) else len(prompt)
+            beats.append(prompt[m.start():end].strip())
+        out = []
+        for s_idx in range(shots):
+            b_idx = min(len(beats) - 1, int(s_idx * len(beats) / shots))
+            out.append(f"{base_ctx[:220]} {beats[b_idx]}".strip())
+        return out
+
+    # Multi-angle Hollywood commercial camera progression (each 5s shot = fresh angle + action evolution)
+    angles = [
+        "Opening wide establishing shot, dramatic start of action: ",
+        "Cut to intense close-up side tracking shot from a completely different low camera angle, fast action progression: ",
+        "Cut to dynamic rear-quarter chase camera angle, peak high-energy climax motion: ",
+        "Cut to sweeping elevated aerial angle revealing the full environment and motion: ",
+        "Cut to dramatic slow-motion hero detail shot with glowing highlights: ",
+        "Cut to cinematic wide pull-back hero finale shot: ",
+    ]
+    return [f"{angles[i % len(angles)]}{prompt}" for i in range(shots)]
+
+
 def _run_video(inp: dict, is_i2v: bool) -> dict:
     """
     Hybrid Fast Cinema Pipeline:
@@ -272,12 +303,15 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
         steps = max(4, min(8, int(inp.get("steps", 4))))
         guidance = float(inp.get("guidance_scale", 1.0))
         pipe = _get_wan14b_t2v()
+        shot_prompts = _build_shot_prompts(prompt, shots)
         for shot_idx in range(shots):
-            gen = torch.Generator("cpu").manual_seed(seed + shot_idx) if seed >= 0 else None
-            print(f"[DODO VIDEO] Generating 14B T2V 4-Step shot {shot_idx + 1}/{shots} ({num_frames}f @ {fps}fps, steps={steps})...", flush=True)
+            cur_seed = (seed + shot_idx * 7919) if seed >= 0 else random.randint(1, 2147483647)
+            gen = torch.Generator("cpu").manual_seed(cur_seed)
+            cur_prompt = shot_prompts[shot_idx]
+            print(f"[DODO VIDEO] Generating 14B T2V 4-Step shot {shot_idx + 1}/{shots} (seed={cur_seed}, {num_frames}f @ {fps}fps, steps={steps})...", flush=True)
             shot_frames = list(
                 pipe(
-                    prompt=prompt,
+                    prompt=cur_prompt,
                     negative_prompt=neg,
                     height=target_h,
                     width=target_w,
@@ -396,8 +430,22 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
 
                 aud_dir = os.path.join(tmpdir, "mmaudio_out")
                 os.makedirs(aud_dir, exist_ok=True)
-                aud_prompt = f"{prompt}, realistic synchronized sound effects, ambient foley, and cinematic matching background music"
-                print(f"[DODO VIDEO] Generating synchronized AI Sound Effects & Music ({actual_dur}s)...", flush=True)
+                # Build hyper-realistic Foley/SFX audio prompt (NO generic music drowning out real engine/rain/drift sounds!)
+                pl = prompt.lower()
+                sfx_hints = []
+                if any(k in pl for k in ("car", "ferrari", "lamborghini", "bmw", "porsche", "drift", "race", "supercar", "truck", "motorcycle", "bike")):
+                    sfx_hints.append("loud realistic supercar V8 V12 engine roaring and revving, deep exhaust rumble, tire screeching drift on asphalt")
+                if any(k in pl for k in ("rain", "wet", "storm", "puddle", "water", "ocean", "sea")):
+                    sfx_hints.append("rain drops hitting metal and wet asphalt, water splashing")
+                if any(k in pl for k in ("city", "street", "new york", "cairo", "traffic", "taxi", "sidewalk")):
+                    sfx_hints.append("authentic busy city street ambience, passing cars, footsteps")
+                if any(k in pl for k in ("bird", "pigeon", "eagle", "wing", "fly")):
+                    sfx_hints.append("wings flapping, wind rushing past")
+                if any(k in pl for k in ("fire", "smoke", "explosion", "laser", "robot", "mech")):
+                    sfx_hints.append("mechanical servo whirring, deep bass rumble, crisp realistic impacts")
+                sfx_prefix = (", ".join(sfx_hints) + ", ") if sfx_hints else ""
+                aud_prompt = f"{sfx_prefix}hyper-realistic real-world foley sound effects and natural ambient audio matching: {prompt[:320]}"
+                print(f"[DODO VIDEO] Generating synchronized real-world AI SFX ({actual_dur}s)...", flush=True)
                 env = os.environ.copy()
                 env["PYTHONPATH"] = f"{MMAUDIO_ROOT}:{env.get('PYTHONPATH', '')}"
                 subprocess.run(
@@ -406,9 +454,10 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
                         "--variant", "large_44k_v2",
                         "--video", raw_mp4,
                         "--prompt", aud_prompt,
-                        "--negative_prompt", "silence, harsh noise, distortion, static, speech, talking",
+                        "--negative_prompt", "music, background music, soundtrack, synth, melody, singing, speech, talking, silence, distortion",
                         "--duration", str(actual_dur),
-                        "--num_steps", "20",
+                        "--num_steps", "25",
+                        "--cfg_strength", "5.0",
                         "--output", aud_dir,
                         "--skip_video_composite",
                     ],
