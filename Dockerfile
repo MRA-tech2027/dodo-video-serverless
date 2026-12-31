@@ -17,8 +17,9 @@ RUN pip install --no-cache-dir \
       "torch==2.7.1" "torchvision==0.22.1" "torchaudio==2.7.1" \
       --index-url https://download.pytorch.org/whl/cu128
 
-# Latest Diffusers (Wan 2.2 TI2V-5B + FLUX.1-schnell) + ByteDance LatentSync 1.5 (Egyptian Lip-Sync)
+# Latest Diffusers (14B T2V/I2V + FLUX) + LatentSync 1.5 + MMAudio (AI Video-to-Audio SFX & Music)
 RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /workspace/LatentSync && \
+    git clone --depth 1 https://github.com/hkchengrex/MMAudio.git /workspace/MMAudio && \
     pip install --no-cache-dir \
       "git+https://github.com/huggingface/diffusers.git" \
       "transformers>=4.49.0" "huggingface-hub>=0.28.0" "accelerate>=1.3.0" \
@@ -26,10 +27,11 @@ RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /workspace/L
       "imageio[ffmpeg]" imageio-ffmpeg opencv-python-headless Pillow \
       edge-tts runpod requests numpy faster-whisper bitsandbytes peft \
       omegaconf insightface onnxruntime-gpu mediapipe decord av kornia \
-      face-alignment scenedetect librosa soundfile python_speech_features
+      face-alignment scenedetect librosa soundfile python_speech_features \
+      open_clip_torch torchdiffeq timm tensordict nitrous-ema colorlog hydra-core
 
 # Build-time smoke test (guarantees zero broken imports at runtime)
-RUN PYTHONPATH=/workspace/LatentSync python3 -c "import torch, bitsandbytes, peft; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO 14B-4STEP + LATENTSYNC 1.5 + WHISPER + QWEN SMOKE TEST OK! ===')"
+RUN PYTHONPATH=/workspace/LatentSync:/workspace/MMAudio python3 -c "import torch, bitsandbytes, peft; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; from mmaudio.eval_utils import all_model_cfg; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO 14B-4STEP + MMAUDIO V2A + LATENTSYNC 1.5 + WHISPER + QWEN SMOKE TEST OK! ===')"
 
 COPY handler.py /workspace/handler.py
 
