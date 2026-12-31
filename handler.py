@@ -97,8 +97,8 @@ def _get_flux():
     return pipe
 
 
-def _ensure_wan14b_and_4step_lora():
-    """Auto-download Wan2.2-I2V-A14B NF4 (21.6 GB) + LightX2V 4-Step LoRA (~1.2 GB) once into NVMe."""
+def _ensure_wan14b_t2v_and_4step_lora():
+    """Ensure 14B T2V NF4 (in_channels=16, already on NVMe) + LightX2V T2V 4-Step LoRAs are ready."""
     from huggingface_hub import snapshot_download, hf_hub_download
     ready_14b = (
         os.path.exists(os.path.join(WAN14B_DIR, "model_index.json"))
@@ -114,24 +114,24 @@ def _ensure_wan14b_and_4step_lora():
             ignore_patterns=["*.md", ".git*"],
         )
     os.makedirs(WAN14B_LORA_DIR, exist_ok=True)
-    high_name = "wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors"
-    low_name = "wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors"
+    high_name = "wan2.2_t2v_A14b_high_noise_lora_rank64_lightx2v_4step_1217.safetensors"
+    low_name = "wan2.2_t2v_A14b_low_noise_lora_rank64_lightx2v_4step_1217.safetensors"
     for fname in (high_name, low_name):
         if not os.path.exists(os.path.join(WAN14B_LORA_DIR, fname)):
-            print(f"[DODO VIDEO] Downloading 4-Step speed LoRA ({fname})...", flush=True)
+            print(f"[DODO VIDEO] Downloading T2V 4-Step speed LoRA ({fname})...", flush=True)
             hf_hub_download("lightx2v/Wan2.2-Distill-Loras", filename=fname, local_dir=WAN14B_LORA_DIR)
     return high_name, low_name
 
 
-def _get_wan14b():
-    """Load Hollywood-grade Wan2.2-I2V-A14B NF4 + LightX2V 4-Step Distill LoRAs (runs on 24GB GPU in ~25s!)."""
+def _get_wan14b_t2v():
+    """Load Hollywood-grade 14B T2V NF4 (in_channels=16) + LightX2V T2V 4-Step Distill LoRAs (~25s per 5s clip!)."""
     global _active_name, _active_pipe
-    if _active_name == "wan14b_i2v" and _active_pipe is not None:
+    if _active_name == "wan14b_t2v" and _active_pipe is not None:
         return _active_pipe
     _unload_active()
-    high_name, low_name = _ensure_wan14b_and_4step_lora()
-    print("[DODO VIDEO] Loading 14B Cinema Engine + 4-Step Speed LoRA...", flush=True)
-    pipe = WanImageToVideoPipeline.from_pretrained(WAN14B_DIR, torch_dtype=torch.bfloat16)
+    high_name, low_name = _ensure_wan14b_t2v_and_4step_lora()
+    print("[DODO VIDEO] Loading 14B T2V Cinema Engine + 4-Step Speed LoRA...", flush=True)
+    pipe = WanPipeline.from_pretrained(WAN14B_DIR, torch_dtype=torch.bfloat16)
     try:
         pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=high_name, adapter_name="high_noise")
         pipe.load_lora_weights(
@@ -141,13 +141,13 @@ def _get_wan14b():
             load_into_transformer_2=True,
         )
         pipe.set_adapters(["high_noise", "low_noise"], adapter_weights=[1.0, 1.0])
-        print("[DODO VIDEO] 4-Step Speed LoRAs attached (high_noise + low_noise)!", flush=True)
+        print("[DODO VIDEO] 14B T2V 4-Step Speed LoRAs attached!", flush=True)
     except Exception as lora_err:
         print(f"[DODO VIDEO] 4-Step LoRA attach warning: {lora_err}", flush=True)
     pipe.enable_model_cpu_offload()
-    _active_name = "wan14b_i2v"
+    _active_name = "wan14b_t2v"
     _active_pipe = pipe
-    print("[DODO VIDEO] 14B Cinema Engine READY!", flush=True)
+    print("[DODO VIDEO] 14B T2V Cinema Engine READY!", flush=True)
     return pipe
 
 
@@ -211,78 +211,81 @@ def _run_text2image(inp: dict) -> dict:
 
 def _run_video(inp: dict, is_i2v: bool) -> dict:
     """
-    Hollywood-Grade 14B Cinema Pipeline + 4-Step Speed LoRA:
-      - If text2video (no input image): generates a DSLR-sharp keyframe with Image Engine + UltraRealism LoRA (~3s),
-        then animates it seamlessly with 14B Cinema Engine in 6 steps (~25-35s per 5s shot)!
-      - If image2video: aspect-preserving center-crop (zero face stretch!) -> 14B Cinema Engine in 6 steps!
+    Hybrid Fast Cinema Pipeline:
+      - Text-to-Video (is_i2v=False): 14B Cinema Engine (NF4, in_channels=16) + 4-Step Speed LoRA -> 6 steps (~25-35s per 5s clip!)
+      - Image-to-Video (is_i2v=True): Unified TI2V-5B Engine (in_channels=48) with aspect-preserving crop -> 24 steps (~45s per 5s clip!)
     """
     prompt = str(inp.get("prompt", "cinematic smooth camera motion, sharp focus, ultra-detailed")).strip()
     neg = str(inp.get("negative_prompt", DEFAULT_NEG))
     aspect = str(inp.get("aspect_ratio", "9:16"))
     w, h = ASPECT_VID.get(aspect, (480, 832))
-    # 81 frames @ 16fps = 5.06s per shot (native Wan2.2-A14B fps); 6 distilled steps @ guidance=1.0 -> ~25-35s!
     duration_sec = max(5, min(30, int(inp.get("duration_sec", 5))))
     fps = int(inp.get("fps", 16))
     num_frames = int(inp.get("num_frames", 81))
     num_frames = max(49, min(121, ((num_frames - 1) // 4) * 4 + 1))
     shots = max(1, min(6, round(duration_sec / max(4.0, num_frames / float(fps)))))
-    steps = max(4, min(12, int(inp.get("steps", 6))))
-    guidance = float(inp.get("guidance_scale", 1.0))
     seed = int(inp.get("seed", -1))
 
-    mod_v = 16
+    mod_v = 32 if is_i2v else 16
     target_w = (w // mod_v) * mod_v
     target_h = (h // mod_v) * mod_v
 
-    if is_i2v:
-        current_img = ImageOps.fit(_load_pil_image(inp), (target_w, target_h), method=Image.LANCZOS)
-    else:
-        # Step 0 for Text-to-Video: synthesize photorealistic cinema keyframe first (~3s)
-        img_w, img_h = ASPECT_IMG.get(aspect, (768, 1344))
-        flux_pipe = _get_flux()
-        gen_img = torch.Generator("cpu").manual_seed(seed) if seed >= 0 else None
-        keyframe = flux_pipe(
-            prompt=prompt,
-            width=img_w,
-            height=img_h,
-            num_inference_steps=4,
-            guidance_scale=0.0,
-            generator=gen_img,
-        ).images[0]
-        current_img = ImageOps.fit(keyframe, (target_w, target_h), method=Image.LANCZOS)
-
-    pipe = _get_wan14b()
     all_frames = []
 
-    for shot_idx in range(shots):
-        gen = torch.Generator("cpu").manual_seed(seed + shot_idx) if seed >= 0 else None
-        print(f"[DODO VIDEO] Generating 14B 4-Step shot {shot_idx + 1}/{shots} ({num_frames}f @ {fps}fps, steps={steps})...", flush=True)
-        shot_frames = list(
-            pipe(
-                image=current_img,
-                prompt=prompt,
-                negative_prompt=neg,
-                height=target_h,
-                width=target_w,
-                num_frames=num_frames,
-                num_inference_steps=steps,
-                guidance_scale=guidance,
-                generator=gen,
-            ).frames[0]
-        )
-        if shot_idx == 0:
-            all_frames.extend(shot_frames)
-        else:
-            all_frames.extend(shot_frames[1:])
-
-        last_f = shot_frames[-1]
-        if isinstance(last_f, Image.Image):
-            current_img = last_f.convert("RGB").resize((target_w, target_h), Image.LANCZOS)
-        else:
-            arr = np.asarray(last_f)
-            if arr.dtype != np.uint8:
-                arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
-            current_img = Image.fromarray(arr).convert("RGB").resize((target_w, target_h), Image.LANCZOS)
+    if not is_i2v:
+        # 14B T2V + 4-Step Speed LoRA (6 distilled steps, guidance=1.0 -> Hollywood quality in ~30s!)
+        steps = max(4, min(12, int(inp.get("steps", 6))))
+        guidance = float(inp.get("guidance_scale", 1.0))
+        pipe = _get_wan14b_t2v()
+        for shot_idx in range(shots):
+            gen = torch.Generator("cpu").manual_seed(seed + shot_idx) if seed >= 0 else None
+            print(f"[DODO VIDEO] Generating 14B T2V 4-Step shot {shot_idx + 1}/{shots} ({num_frames}f @ {fps}fps, steps={steps})...", flush=True)
+            shot_frames = list(
+                pipe(
+                    prompt=prompt,
+                    negative_prompt=neg,
+                    height=target_h,
+                    width=target_w,
+                    num_frames=num_frames,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                ).frames[0]
+            )
+            all_frames.extend(shot_frames if shot_idx == 0 else shot_frames[1:])
+    else:
+        # I2V using native TI2V-5B (48 channels) with crisp aspect-preserving center crop
+        steps = max(18, min(32, int(inp.get("steps", 24))))
+        if steps < 18:
+            steps = 24
+        guidance = 5.0
+        current_img = ImageOps.fit(_load_pil_image(inp), (target_w, target_h), method=Image.LANCZOS)
+        pipe = _get_wan("wan_i2v")
+        for shot_idx in range(shots):
+            gen = torch.Generator("cpu").manual_seed(seed + shot_idx) if seed >= 0 else None
+            print(f"[DODO VIDEO] Generating I2V shot {shot_idx + 1}/{shots} ({num_frames}f @ {fps}fps, steps={steps})...", flush=True)
+            shot_frames = list(
+                pipe(
+                    image=current_img,
+                    prompt=prompt,
+                    negative_prompt=neg,
+                    height=target_h,
+                    width=target_w,
+                    num_frames=num_frames,
+                    num_inference_steps=steps,
+                    guidance_scale=guidance,
+                    generator=gen,
+                ).frames[0]
+            )
+            all_frames.extend(shot_frames if shot_idx == 0 else shot_frames[1:])
+            last_f = shot_frames[-1]
+            if isinstance(last_f, Image.Image):
+                current_img = last_f.convert("RGB").resize((target_w, target_h), Image.LANCZOS)
+            else:
+                arr = np.asarray(last_f)
+                if arr.dtype != np.uint8:
+                    arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+                current_img = Image.fromarray(arr).convert("RGB").resize((target_w, target_h), Image.LANCZOS)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         raw_mp4 = os.path.join(tmpdir, "raw.mp4")
