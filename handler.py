@@ -135,6 +135,22 @@ def _ensure_wan14b_t2v_and_4step_lora():
     return high_name, low_name
 
 
+def _load_4bit_umt5(model_dir: str):
+    """Load UMT5-XXL text_encoder in 4-bit NF4 (3GB instead of 11.4GB RAM) to prevent Linux OOM exit 137 on 32GB workers."""
+    try:
+        from transformers import UMT5EncoderModel, BitsAndBytesConfig
+        te_dir = os.path.join(model_dir, "text_encoder")
+        if not os.path.exists(te_dir):
+            return None
+        qcfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+        te = UMT5EncoderModel.from_pretrained(te_dir, quantization_config=qcfg, torch_dtype=torch.bfloat16, low_cpu_mem_usage=True)
+        print("[DODO VIDEO] UMT5 text_encoder loaded in 4-bit (saved ~8.4GB RAM!)", flush=True)
+        return te
+    except Exception as e:
+        print(f"[DODO VIDEO] 4-bit UMT5 fallback to bf16: {e}", flush=True)
+        return None
+
+
 def _get_wan14b_t2v():
     """Load Hollywood-grade 14B T2V NF4 (in_channels=16) + LightX2V T2V 4-Step Distill LoRAs (~25s per 5s clip!)."""
     global _active_name, _active_pipe
@@ -143,7 +159,12 @@ def _get_wan14b_t2v():
     _unload_active()
     high_name, low_name = _ensure_wan14b_t2v_and_4step_lora()
     print("[DODO VIDEO] Loading 14B T2V Cinema Engine + 4-Step Speed LoRA...", flush=True)
-    pipe = WanPipeline.from_pretrained(WAN14B_DIR, torch_dtype=torch.bfloat16)
+    te_4bit = _load_4bit_umt5(WAN14B_DIR)
+    pipe_kw = {"torch_dtype": torch.bfloat16, "low_cpu_mem_usage": True}
+    if te_4bit is not None:
+        pipe_kw["text_encoder"] = te_4bit
+    pipe = WanPipeline.from_pretrained(WAN14B_DIR, **pipe_kw)
+    gc.collect()
     try:
         pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=high_name, adapter_name="high_noise")
         pipe.load_lora_weights(
@@ -157,6 +178,7 @@ def _get_wan14b_t2v():
     except Exception as lora_err:
         print(f"[DODO VIDEO] 4-Step LoRA attach warning: {lora_err}", flush=True)
     pipe.enable_model_cpu_offload()
+    gc.collect()
     _active_name = "wan14b_t2v"
     _active_pipe = pipe
     print("[DODO VIDEO] 14B T2V Cinema Engine READY!", flush=True)
@@ -301,7 +323,12 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
                     print(f"[DODO VIDEO] Downloading I2V 4-Step speed LoRA ({fn})...", flush=True)
                     hf_hub_download("lightx2v/Wan2.2-Distill-Loras", filename=fn, local_dir=WAN14B_LORA_DIR)
             print("[DODO VIDEO] Loading 14B I2V Cinema Engine + 4-Step LoRA...", flush=True)
-            pipe = WanImageToVideoPipeline.from_pretrained(WAN14B_I2V_DIR, torch_dtype=torch.bfloat16)
+            te_4bit = _load_4bit_umt5(WAN14B_I2V_DIR)
+            pipe_kw = {"torch_dtype": torch.bfloat16, "low_cpu_mem_usage": True}
+            if te_4bit is not None:
+                pipe_kw["text_encoder"] = te_4bit
+            pipe = WanImageToVideoPipeline.from_pretrained(WAN14B_I2V_DIR, **pipe_kw)
+            gc.collect()
             try:
                 pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=hi_i2v, adapter_name="high_noise")
                 pipe.load_lora_weights(WAN14B_LORA_DIR, weight_name=lo_i2v, adapter_name="low_noise", load_into_transformer_2=True)
