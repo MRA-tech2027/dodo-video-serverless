@@ -178,6 +178,8 @@ def _get_wan14b_t2v():
         print("[DODO VIDEO] 14B T2V 4-Step Speed LoRAs attached!", flush=True)
     except Exception as lora_err:
         print(f"[DODO VIDEO] 4-Step LoRA attach warning: {lora_err}", flush=True)
+    pipe.vae.enable_tiling()
+    pipe.vae.enable_slicing()
     pipe.enable_model_cpu_offload()
     gc.collect()
     _active_name = "wan14b_t2v"
@@ -370,6 +372,8 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
                 print("[DODO VIDEO] 14B I2V 4-Step Speed LoRAs attached!", flush=True)
             except Exception as e:
                 print(f"[DODO VIDEO] I2V 4-Step LoRA attach warning: {e}", flush=True)
+            pipe.vae.enable_tiling()
+            pipe.vae.enable_slicing()
             pipe.enable_model_cpu_offload()
             _active_name = "wan14b_i2v"
             _active_pipe = pipe
