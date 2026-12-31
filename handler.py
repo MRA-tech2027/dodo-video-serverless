@@ -34,6 +34,7 @@ MMAUDIO_ROOT = "/workspace/MMAudio"
 MMAUDIO_WEIGHTS = f"{VOL_ROOT}/mmaudio-weights"
 WHISPER_DIR = f"{VOL_ROOT}/whisper-cache"
 QWEN_DIR = f"{VOL_ROOT}/Qwen2.5-3B-Instruct"
+VOICETUT_DIR = f"{VOL_ROOT}/VoiceTut-TTS"
 
 # Keep only one heavy pipeline resident at a time so 22GB RTX 4090 NEVER hits OOM
 _active_name = None
@@ -522,27 +523,67 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
         }
 
 
-def _run_tts(inp: dict) -> dict:
-    """Fast Egyptian Arabic / English neural voiceover via edge-tts."""
-    import edge_tts
+def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Mohamed", rate: str = "+5%") -> str:
+    """
+    Generate authentic Egyptian Arabic speech via VoiceTut-TTS (cached on NVMe),
+    falling back seamlessly to edge-tts if non-Arabic or VoiceTut unavailable.
+    """
+    has_arabic = any("\u0600" <= ch <= "\u06FF" for ch in text)
+    if has_arabic:
+        try:
+            from voicetut_tts import VoiceTutTTS
+            _free_gpu()
+            if not os.path.exists(os.path.join(VOICETUT_DIR, "config.json")):
+                from huggingface_hub import snapshot_download
+                os.makedirs(VOICETUT_DIR, exist_ok=True)
+                print("[DODO VOICE] Downloading VoiceTut-TTS Egyptian studio model (~1.2GB, one-time)...", flush=True)
+                snapshot_download("mohammedaly22/VoiceTut-TTS", local_dir=VOICETUT_DIR, ignore_patterns=["*.md", ".git*"])
+            tts = VoiceTutTTS.from_pretrained(VOICETUT_DIR)
+            v_low = str(voice or "").lower()
+            if "salma" in v_low or "female" in v_low or "asmaa" in v_low or "fatma" in v_low:
+                spk = "Asmaa"
+            else:
+                spk = "Mohamed"
+            wav_tmp = out_path if out_path.endswith(".wav") else (out_path + ".wav")
+            tts.synthesize(text=text, speaker=spk, speed=1.08, output=wav_tmp)
+            del tts
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if out_path.endswith(".mp3") and wav_tmp != out_path:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", wav_tmp, "-c:a", "libmp3lame", "-b:a", "192k", out_path],
+                    check=True,
+                )
+            print(f"[DODO VOICE] VoiceTut Egyptian TTS OK (speaker={spk})", flush=True)
+            return spk
+        except Exception as e:
+            print(f"[DODO VOICE] VoiceTut fallback to neural TTS: {e}", flush=True)
 
+    edge_voice = voice if "-" in str(voice) else ("ar-EG-SalmaNeural" if "female" in str(voice).lower() or "asmaa" in str(voice).lower() else "ar-EG-ShakirNeural")
+    subprocess.run(
+        ["edge-tts", "--voice", edge_voice, f"--rate={rate}", "--text", text, "--write-media", out_path],
+        check=True,
+        timeout=60,
+    )
+    return edge_voice
+
+
+def _run_tts(inp: dict) -> dict:
+    """Authentic Egyptian Arabic (VoiceTut-TTS) / English neural voiceover."""
     text = str(inp.get("text", "")).strip()
     if not text:
         return {"error": "text is required"}
-    voice = str(inp.get("voice", "ar-EG-ShakirNeural"))
+    voice = str(inp.get("voice", "Mohamed"))
     rate = str(inp.get("rate", "+0%"))
 
     with tempfile.TemporaryDirectory() as tmpdir:
         out_mp3 = os.path.join(tmpdir, "vo.mp3")
-        subprocess.run(
-            ["edge-tts", "--voice", voice, f"--rate={rate}", "--text", text, "--write-media", out_mp3],
-            check=True,
-            timeout=60,
-        )
+        used_voice = _synthesize_egyptian_audio(text, out_mp3, voice=voice, rate=rate)
         return {
             "audio_b64": base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"),
             "content_type": "audio/mpeg",
-            "voice": voice,
+            "voice": used_voice,
         }
 
 
@@ -615,11 +656,7 @@ def _run_talking_avatar(inp: dict) -> dict:
             with urllib.request.urlopen(req, timeout=45) as resp, open(raw_audio, "wb") as f:
                 f.write(resp.read())
         else:
-            subprocess.run(
-                ["edge-tts", "--voice", voice, "--rate=+5%", "--text", text, "--write-media", raw_audio],
-                check=True,
-                timeout=60,
-            )
+            _synthesize_egyptian_audio(text, raw_audio, voice=voice, rate="+5%")
 
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", raw_audio, "-t", str(max_sec), "-ar", "16000", "-ac", "1", audio_wav],

@@ -28,13 +28,14 @@ RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /workspace/L
       edge-tts runpod requests numpy faster-whisper bitsandbytes peft \
       omegaconf insightface onnxruntime-gpu mediapipe decord av kornia \
       face-alignment scenedetect librosa soundfile python_speech_features \
-      open_clip_torch torchdiffeq timm tensordict nitrous-ema colorlog hydra-core && \
+      open_clip_torch torchdiffeq timm tensordict nitrous-ema colorlog hydra-core \
+      "git+https://github.com/k2-fsa/OmniVoice.git" voicetut-tts && \
     pip install --no-cache-dir --force-reinstall --no-deps \
       "torch==2.7.1" "torchvision==0.22.1" "torchaudio==2.7.1" \
       --index-url https://download.pytorch.org/whl/cu128
 
 # Build-time smoke test (guarantees zero broken imports & matching torch/torchaudio ABI at runtime!)
-RUN PYTHONPATH=/workspace/LatentSync:/workspace/MMAudio python3 -c "import torch, torchvision, torchaudio, bitsandbytes, peft; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; from mmaudio.eval_utils import all_model_cfg; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO 14B-4STEP + MMAUDIO V2A + LATENTSYNC 1.5 + WHISPER + QWEN SMOKE TEST OK! ===')"
+RUN PYTHONPATH=/workspace/LatentSync:/workspace/MMAudio python3 -c "import torch, torchvision, torchaudio, bitsandbytes, peft; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; from mmaudio.eval_utils import all_model_cfg; from voicetut_tts import VoiceTutTTS; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO 14B-4STEP + MMAUDIO V2A + VOICETUT EG + LATENTSYNC 1.5 SMOKE TEST OK! ===')"
 
 COPY handler.py /workspace/handler.py
 
