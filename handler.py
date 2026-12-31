@@ -101,7 +101,8 @@ def _get_flux():
         print("[DODO VIDEO] UltraRealism LoRA fused!", flush=True)
     except Exception as e:
         print(f"[DODO VIDEO] UltraRealism LoRA skipped: {e}", flush=True)
-    pipe.enable_model_cpu_offload()
+    pipe.vae.enable_slicing()
+    pipe.enable_sequential_cpu_offload()
     _active_name = "flux"
     _active_pipe = pipe
     print("[DODO VIDEO] Image engine READY!", flush=True)
@@ -453,10 +454,11 @@ def _run_tts(inp: dict) -> dict:
 
     with tempfile.TemporaryDirectory() as tmpdir:
         out_mp3 = os.path.join(tmpdir, "vo.mp3")
-        async def _synth():
-            comm = edge_tts.Communicate(text, voice=voice, rate=rate)
-            await comm.save(out_mp3)
-        asyncio.run(_synth())
+        subprocess.run(
+            ["edge-tts", "--voice", voice, f"--rate={rate}", "--text", text, "--write-media", out_mp3],
+            check=True,
+            timeout=60,
+        )
         return {
             "audio_b64": base64.b64encode(Path(out_mp3).read_bytes()).decode("ascii"),
             "content_type": "audio/mpeg",
@@ -533,10 +535,11 @@ def _run_talking_avatar(inp: dict) -> dict:
             with urllib.request.urlopen(req, timeout=45) as resp, open(raw_audio, "wb") as f:
                 f.write(resp.read())
         else:
-            async def _synth():
-                comm = edge_tts.Communicate(text, voice=voice, rate="+5%")
-                await comm.save(raw_audio)
-            asyncio.run(_synth())
+            subprocess.run(
+                ["edge-tts", "--voice", voice, "--rate=+5%", "--text", text, "--write-media", raw_audio],
+                check=True,
+                timeout=60,
+            )
 
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", raw_audio, "-t", str(max_sec), "-ar", "16000", "-ac", "1", audio_wav],
