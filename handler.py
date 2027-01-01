@@ -998,6 +998,128 @@ def _run_analyze_video_montage(inp: dict) -> dict:
         }
 
 
+def _run_motion_plan(inp: dict) -> dict:
+    """
+    Self-hosted Qwen2.5-3B-Instruct Egyptian Motion-Graphics Storyboard Director.
+    Generates 4-5 deeply topic-specific scenes (hero, steps, comparison, stats, cta)
+    with natural Egyptian Arabic narration and real subject-matter details.
+    """
+    import re
+    import json
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    topic = str(inp.get("topic", "")).strip()
+    if not topic:
+        return {"error": "topic is required"}
+    scene_count = max(3, min(6, int(inp.get("sceneCount", 5))))
+    is_ar = any("\u0600" <= ch <= "\u06FF" for ch in topic)
+
+    _unload_active()
+    os.makedirs(QWEN_DIR, exist_ok=True)
+    qwen_ready = (
+        os.path.exists(os.path.join(QWEN_DIR, "config.json"))
+        and os.path.exists(os.path.join(QWEN_DIR, "model-00001-of-00002.safetensors"))
+        and os.path.exists(os.path.join(QWEN_DIR, "model-00002-of-00002.safetensors"))
+    )
+    if not qwen_ready:
+        from huggingface_hub import snapshot_download
+        snapshot_download("Qwen/Qwen2.5-3B-Instruct", local_dir=QWEN_DIR, ignore_patterns=["*.md", ".git*"])
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    tokenizer = AutoTokenizer.from_pretrained(QWEN_DIR)
+    llm = AutoModelForCausalLM.from_pretrained(
+        QWEN_DIR,
+        torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+        device_map="auto" if device == "cuda" else None,
+    )
+
+    lang_rule = (
+        "Write ALL titles, badges, bullets, labels, and spoken narration in natural, engaging Egyptian Arabic (عامية مصرية محترفة ومفهومة). "
+        "NEVER use generic filler like 'حدد هدفك' or 'استخدم أدوات ذكية' — give REAL, concrete, accurate facts, tools, steps, and numbers strictly about the user's topic!"
+        if is_ar
+        else "Write ALL titles, badges, bullets, labels, and spoken narration in punchy English. Give REAL, concrete, accurate facts, tools, steps, and numbers strictly about the user's topic!"
+    )
+
+    system_msg = (
+        "You are an expert Viral Motion-Graphics & Explainer Video Director. "
+        f"{lang_rule}\n"
+        f'Return ONLY a valid JSON object with key "scenes" containing exactly {scene_count} scenes.\n'
+        "Use a strong visual sequence: scene 1 visualType='hero', scene 2 visualType='steps', "
+        "scene 3 visualType='comparison', scene 4 visualType='stats', scene 5 visualType='cta'.\n"
+        "Each scene MUST have:\n"
+        '- id: "m1".."m5"\n'
+        '- visualType: one of "hero" | "steps" | "comparison" | "stats" | "cta"\n'
+        "- badge: short 2-4 word pill\n"
+        "- title: punchy 3-7 word headline specific to the topic\n"
+        "- subtitle: 4-10 word supporting line specific to the topic\n"
+        "- bullets: array of 2-3 concrete, topic-specific short points (for comparison: [old/wrong way about this topic, smart/right way about this topic])\n"
+        "- leftLabel: (for comparison) short label with ❌\n"
+        "- rightLabel: (for comparison) short label with ✅\n"
+        "- statValue: (for stats) short metric like '90%' or '3x' or '6 شهور'\n"
+        "- statLabel: (for stats) what the metric measures for this topic\n"
+        '- bars: (for stats) array of 3 objects [{"label": "...", "value": 85}, ...] specific to this topic\n'
+        "- narration: 1-2 natural spoken sentences (15-28 words) specifically teaching/presenting THIS scene's content\n"
+        "- durationSec: number between 4.5 and 7.0"
+    )
+    user_msg = f"Create a {scene_count}-scene Motion Graphics explainer storyboard strictly about: {topic}\nReturn ONLY valid JSON."
+
+    messages = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg},
+    ]
+    prompt_text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer([prompt_text], return_tensors="pt").to(llm.device)
+    with torch.no_grad():
+        out_ids = llm.generate(**inputs, max_new_tokens=1600, temperature=0.45, do_sample=True)
+    gen_ids = out_ids[0][inputs.input_ids.shape[1]:]
+    raw_out = tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+
+    del llm, tokenizer
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    m = re.search(r"\{[\s\S]*\}", raw_out)
+    if not m:
+        return {"error": "AI planner returned invalid JSON"}
+    parsed = json.loads(m.group(0))
+    raw_scenes = parsed.get("scenes", [])
+    valid_types = ("hero", "steps", "comparison", "stats", "cta")
+    cleaned = []
+    for idx, sc in enumerate(raw_scenes[:scene_count]):
+        vt = str(sc.get("visualType", valid_types[min(idx, len(valid_types) - 1)]))
+        if vt not in valid_types:
+            vt = valid_types[min(idx, len(valid_types) - 1)]
+        bullets = sc.get("bullets") or []
+        if not isinstance(bullets, list):
+            bullets = [str(bullets)]
+        bars = sc.get("bars") or []
+        if not isinstance(bars, list):
+            bars = []
+        cleaned.append({
+            "id": str(sc.get("id") or f"m{idx + 1}"),
+            "visualType": vt,
+            "badge": str(sc.get("badge", ""))[:36],
+            "title": str(sc.get("title", topic[:40]))[:70],
+            "subtitle": str(sc.get("subtitle", ""))[:95],
+            "bullets": [str(b)[:85] for b in bullets[:3] if str(b).strip()],
+            "leftLabel": str(sc.get("leftLabel", ""))[:32] if sc.get("leftLabel") else None,
+            "rightLabel": str(sc.get("rightLabel", ""))[:32] if sc.get("rightLabel") else None,
+            "statValue": str(sc.get("statValue", ""))[:18] if sc.get("statValue") else None,
+            "statLabel": str(sc.get("statLabel", ""))[:55] if sc.get("statLabel") else None,
+            "bars": [
+                {"label": str(b.get("label", ""))[:26], "value": max(10, min(100, int(b.get("value", 80))))}
+                for b in bars[:3]
+                if isinstance(b, dict)
+            ] if bars else None,
+            "narration": str(sc.get("narration", ""))[:280],
+            "durationSec": max(4.0, min(9.0, float(sc.get("durationSec", 5.5)))),
+        })
+    if not cleaned:
+        return {"error": "No scenes generated"}
+    return {"scenes": cleaned, "used_ai": True}
+
+
 def handler(event):
     inp = event.get("input", {})
     task = str(inp.get("task", "text2video")).lower()
@@ -1011,6 +1133,8 @@ def handler(event):
         return _run_talking_avatar(inp)
     if task == "analyze_video_montage":
         return _run_analyze_video_montage(inp)
+    if task == "motion_plan":
+        return _run_motion_plan(inp)
     if task == "tts":
         return _run_tts(inp)
     return {"error": f"Unknown task: {task}"}
