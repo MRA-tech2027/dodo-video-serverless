@@ -561,11 +561,16 @@ def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Ahmed", r
                 print("[DODO VOICE] VoiceTut-TTS Egyptian engine READY & cached in GPU!", flush=True)
 
             tts = _active_pipe
-            v_low = str(voice or "").lower()
-            if "salma" in v_low or "female" in v_low or "asmaa" in v_low or "fatma" in v_low or "yasmin" in v_low:
-                spk = "Yasmin"
+            eg_males = ["Ahmed", "Ali", "Hassan", "Karim", "Mahmoud", "Mohammed", "Mostafa", "Ramy", "Shaker", "Tareq", "Yehia", "Youssef"]
+            eg_females = ["Hadeer", "Hanan", "Mariam", "Rana", "Sarah", "Yasmin", "Yara"]
+            all_eg = {s.lower(): s for s in (eg_males + eg_females)}
+            v_low = str(voice or "").strip().lower()
+            if v_low in all_eg:
+                spk = all_eg[v_low]
+            elif "salma" in v_low or "female" in v_low or "asmaa" in v_low or "fatma" in v_low:
+                spk = random.choice(eg_females)
             else:
-                spk = "Ahmed"
+                spk = random.choice(eg_males)
             wav_tmp = out_path if out_path.endswith(".wav") else (out_path + ".wav")
             tts.synthesize(text=text, speaker=spk, speed=1.08, output=wav_tmp)
             if out_path.endswith(".mp3") and wav_tmp != out_path:
@@ -1030,7 +1035,13 @@ def _run_motion_plan(inp: dict) -> dict:
     if not topic:
         return {"error": "topic is required"}
     scene_count = max(3, min(6, int(inp.get("sceneCount", 5))))
+    voice_gender = str(inp.get("voiceGender", "male")).lower()
     is_ar = any("\u0600" <= ch <= "\u06FF" for ch in topic)
+    duet_note = (
+        " Write the narration across scenes as a lively Egyptian podcast conversation alternating between a Male host (scenes 1, 3, 5) and a Female co-host (scenes 2, 4) reacting naturally to each other!"
+        if voice_gender == "duet"
+        else ""
+    )
 
     _unload_active()
     os.makedirs(QWEN_DIR, exist_ok=True)
@@ -1060,7 +1071,7 @@ def _run_motion_plan(inp: dict) -> dict:
 
     system_msg = (
         "You are an expert Viral Motion-Graphics & Explainer Video Director. "
-        f"{lang_rule}\n"
+        f"{lang_rule}{duet_note}\n"
         f'Return ONLY a valid JSON object with key "scenes" containing exactly {scene_count} scenes.\n'
         "Use a strong visual sequence: scene 1 visualType='hero', scene 2 visualType='steps', "
         "scene 3 visualType='comparison', scene 4 visualType='stats', scene 5 visualType='cta'.\n"
