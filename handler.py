@@ -13,6 +13,7 @@ import urllib.request
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ["USE_HUB_KERNELS"] = "0"
 os.environ["USE_KERNELS"] = "0"
 os.environ["TRANSFORMERS_NO_KERNELS"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
@@ -535,16 +536,17 @@ def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Ahmed", r
     has_arabic = any("\u0600" <= ch <= "\u06FF" for ch in text)
     if has_arabic:
         try:
-            # Disable HF hub community kernels completely (avoids 429 rate limits & trust_remote_code errors!)
+            # Disable HF Hub community kernels cleanly via official USE_HUB_KERNELS=0
+            # (never mock is_kernels_available=False while _kernels_enabled() is True, or transformers raises ImportError!)
+            os.environ["USE_HUB_KERNELS"] = "0"
             try:
-                import transformers.utils.import_utils as _tu
-                _tu.is_kernels_available = lambda: False
+                import transformers.modeling_utils as _mu
+                _mu._kernels_enabled = lambda: False
             except Exception:
                 pass
             try:
                 import transformers.integrations.hub_kernels as _hk
-                _hk.is_kernels_available = lambda: False
-                _hk.use_kernel_forward_from_hub = lambda *a, **kw: (lambda cls: cls)
+                _hk._kernels_enabled = lambda: False
             except Exception:
                 pass
 
