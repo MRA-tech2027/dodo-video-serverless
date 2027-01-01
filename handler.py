@@ -13,6 +13,9 @@ import urllib.request
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+os.environ["USE_KERNELS"] = "0"
+os.environ["TRANSFORMERS_NO_KERNELS"] = "1"
+os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
 import numpy as np
 import runpod
@@ -523,33 +526,48 @@ def _run_video(inp: dict, is_i2v: bool) -> dict:
         }
 
 
-def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Mohamed", rate: str = "+5%") -> str:
+def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Ahmed", rate: str = "+5%") -> str:
     """
-    Generate authentic Egyptian Arabic speech via VoiceTut-TTS (cached on NVMe),
+    Generate authentic Egyptian Arabic speech via VoiceTut-TTS (cached on NVMe & resident in VRAM across scenes),
     falling back seamlessly to edge-tts if non-Arabic or VoiceTut unavailable.
     """
+    global _active_name, _active_pipe
     has_arabic = any("\u0600" <= ch <= "\u06FF" for ch in text)
     if has_arabic:
         try:
+            # Disable HF hub community kernels completely (avoids 429 rate limits & trust_remote_code errors!)
+            try:
+                import transformers.utils.import_utils as _tu
+                _tu.is_kernels_available = lambda: False
+            except Exception:
+                pass
+            try:
+                import transformers.integrations.hub_kernels as _hk
+                _hk.is_kernels_available = lambda: False
+                _hk.use_kernel_forward_from_hub = lambda *a, **kw: (lambda cls: cls)
+            except Exception:
+                pass
+
             from voicetut_tts import VoiceTutTTS
-            _unload_active()
-            if not os.path.exists(os.path.join(VOICETUT_DIR, "config.json")):
-                from huggingface_hub import snapshot_download
-                os.makedirs(VOICETUT_DIR, exist_ok=True)
-                print("[DODO VOICE] Downloading VoiceTut-TTS Egyptian studio model (~1.2GB, one-time)...", flush=True)
-                snapshot_download("mohammedaly22/VoiceTut-TTS", local_dir=VOICETUT_DIR, ignore_patterns=["*.md", ".git*"])
-            tts = VoiceTutTTS.from_pretrained(VOICETUT_DIR)
+            if _active_name != "voicetut" or _active_pipe is None:
+                _unload_active()
+                if not os.path.exists(os.path.join(VOICETUT_DIR, "config.json")):
+                    from huggingface_hub import snapshot_download
+                    os.makedirs(VOICETUT_DIR, exist_ok=True)
+                    print("[DODO VOICE] Downloading VoiceTut-TTS Egyptian studio model (~2.3GB, one-time)...", flush=True)
+                    snapshot_download("mohammedaly22/VoiceTut-TTS", local_dir=VOICETUT_DIR, ignore_patterns=["*.md", ".git*"])
+                _active_pipe = VoiceTutTTS.from_pretrained(VOICETUT_DIR)
+                _active_name = "voicetut"
+                print("[DODO VOICE] VoiceTut-TTS Egyptian engine READY & cached in GPU!", flush=True)
+
+            tts = _active_pipe
             v_low = str(voice or "").lower()
-            if "salma" in v_low or "female" in v_low or "asmaa" in v_low or "fatma" in v_low:
-                spk = "Asmaa"
+            if "salma" in v_low or "female" in v_low or "asmaa" in v_low or "fatma" in v_low or "yasmin" in v_low:
+                spk = "Yasmin"
             else:
-                spk = "Mohamed"
+                spk = "Ahmed"
             wav_tmp = out_path if out_path.endswith(".wav") else (out_path + ".wav")
             tts.synthesize(text=text, speaker=spk, speed=1.08, output=wav_tmp)
-            del tts
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
             if out_path.endswith(".mp3") and wav_tmp != out_path:
                 subprocess.run(
                     ["ffmpeg", "-y", "-v", "error", "-i", wav_tmp, "-c:a", "libmp3lame", "-b:a", "192k", out_path],
