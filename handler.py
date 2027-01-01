@@ -532,7 +532,7 @@ def _synthesize_egyptian_audio(text: str, out_path: str, voice: str = "Mohamed",
     if has_arabic:
         try:
             from voicetut_tts import VoiceTutTTS
-            _free_gpu()
+            _unload_active()
             if not os.path.exists(os.path.join(VOICETUT_DIR, "config.json")):
                 from huggingface_hub import snapshot_download
                 os.makedirs(VOICETUT_DIR, exist_ok=True)
