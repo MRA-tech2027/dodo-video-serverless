@@ -34,8 +34,11 @@ RUN git clone --depth 1 https://github.com/bytedance/LatentSync.git /workspace/L
       "torch==2.7.1" "torchvision==0.22.1" "torchaudio==2.7.1" \
       --index-url https://download.pytorch.org/whl/cu128
 
+# LatentSync whisper audio loader requires ffmpeg-python (`import ffmpeg`)
+RUN pip install --no-cache-dir ffmpeg-python
+
 # Build-time smoke test (guarantees zero broken imports & matching torch/torchaudio ABI at runtime!)
-RUN PYTHONPATH=/workspace/LatentSync:/workspace/MMAudio python3 -c "import torch, torchvision, torchaudio, bitsandbytes, peft; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; from mmaudio.eval_utils import all_model_cfg; from voicetut_tts import VoiceTutTTS; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO 14B-4STEP + MMAUDIO V2A + VOICETUT EG + LATENTSYNC 1.5 SMOKE TEST OK! ===')"
+RUN PYTHONPATH=/workspace/LatentSync:/workspace/MMAudio python3 -c "import ffmpeg, torch, torchvision, torchaudio, bitsandbytes, peft; from diffusers import FluxPipeline, WanPipeline, WanImageToVideoPipeline; from diffusers.utils import export_to_video; from faster_whisper import WhisperModel; from transformers import AutoModelForCausalLM, AutoTokenizer; from mmaudio.eval_utils import all_model_cfg; from voicetut_tts import VoiceTutTTS; import edge_tts, runpod, insightface, mediapipe, omegaconf, decord, kornia; print('=== DODO VIDEO 14B-4STEP + MMAUDIO V2A + VOICETUT EG + LATENTSYNC 1.5 SMOKE TEST OK! ===')"
 
 COPY handler.py /workspace/handler.py
 
